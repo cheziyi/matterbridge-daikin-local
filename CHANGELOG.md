@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.2] - 2026-12-14
+
+### Fixed
+
+- [devices]: Cut the names of the air conditioners, and of their switches and sensors, to the 32 bytes Matter allows, not to 32 characters. A name with accents or characters of other scripts could take more than 32 bytes, and the air conditioner was then left out of Matter.
+
 ## [0.12.1] - 2026-11-01
 
 ### Fixed
