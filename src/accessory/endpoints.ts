@@ -39,7 +39,7 @@ import { BridgedDeviceBasicInformation, FanControl, type ModeSelect } from 'matt
 import type { Semtag } from 'matterbridge/matter/types';
 
 import { maxDeviceNameLength } from '../config.js';
-import { clampTemperature, composeDeviceName, getFanModeSequence } from '../mapping.js';
+import { clampTemperature, composeDeviceName, cutToBytes, getFanModeSequence } from '../mapping.js';
 import type { EndpointIds } from '../platform/endpointIds.js';
 import type { AccessoryLayout } from './layout.js';
 
@@ -80,11 +80,11 @@ export function getDeviceName(serial: string): string {
  *
  * @param {MatterbridgeEndpoint} endpoint The endpoint: the air conditioner, or a device of its own beside it.
  * @param {string} name The name the user gave the device.
- * @returns {string} The label, of at most 32 characters.
+ * @returns {string} The label, of at most 32 bytes.
  */
 export function getDeviceLabel(endpoint: MatterbridgeEndpoint, name: string): string {
   const label = labels.get(endpoint);
-  return label === undefined ? name.slice(0, maxDeviceNameLength) : composeDeviceName(name, label);
+  return label === undefined ? cutToBytes(name, maxDeviceNameLength) : composeDeviceName(name, label);
 }
 
 /**

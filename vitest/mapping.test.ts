@@ -9,6 +9,7 @@ import { FanControl, Thermostat } from 'matterbridge/matter/clusters';
 import {
   clampTemperature,
   composeDeviceName,
+  cutToBytes,
   fanStepToPercent,
   getFanModeSequence,
   getFanSteps,
@@ -159,5 +160,15 @@ describe('mapping', () => {
     const long = composeDeviceName('The Very Large Upstairs Living Room', 'Horizontal Swing');
     expect(long).toBe('The Very Large Horizontal Swing');
     expect(long.length).toBeLessThanOrEqual(32);
+    // Matter counts the bytes: each of these characters takes three.
+    expect(composeDeviceName('楼上客厅的空调', 'Vertical Swing')).toBe('楼上客厅的 Vertical Swing');
+  });
+
+  test('should cut a text to the bytes Matter takes, never inside a character', () => {
+    expect(cutToBytes('Living Room', 32)).toBe('Living Room');
+    // 32 characters, with a three-byte trademark sign: 34 bytes.
+    expect(cutToBytes('Daikin Emura™ Upstairs Bedroom 2', 32)).toBe('Daikin Emura™ Upstairs Bedroom');
+    expect(cutToBytes('ab™', 4)).toBe('ab');
+    expect(cutToBytes('a😀', 4)).toBe('a');
   });
 });
