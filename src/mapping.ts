@@ -282,16 +282,41 @@ export function resolveSwingMode(current: SwingMode, change: SwingChange, suppor
 }
 
 /**
+ * Cut a text to the bytes a Matter string takes
+ *
+ * Matter limits a string by the bytes of its UTF-8 encoding, not by its characters: a `™` takes three. The text is cut
+ * between characters, never inside one.
+ *
+ * Edge cases:
+ *  - a text that fits -> unchanged
+ *  - a character that would cross the limit -> left out, with every character after it
+ *
+ * @param {string} text The text.
+ * @param {number} maxBytes The most bytes the encoded text may take.
+ * @returns {string} The longest start of the text that fits.
+ */
+export function cutToBytes(text: string, maxBytes: number): string {
+  let bytes = 0;
+  let cut = '';
+  for (const character of text) {
+    bytes += Buffer.byteLength(character, 'utf8');
+    if (bytes > maxBytes) break;
+    cut += character;
+  }
+  return cut;
+}
+
+/**
  * Compose the name of an extra endpoint of a device
  *
  * Edge cases:
- *  - a result longer than 32 characters, the longest Matter node label, has its base name cut short, never its suffix
+ *  - a result longer than 32 bytes, the longest Matter node label, has its base name cut short, never its suffix
  *
  * @param {string} baseName The device name.
  * @param {string} suffix What the endpoint is, such as `Vertical Swing`.
  * @returns {string} The base name, a space and the suffix.
  */
 export function composeDeviceName(baseName: string, suffix: string): string {
-  const room = maxDeviceNameLength - suffix.length - 1;
-  return `${baseName.slice(0, Math.max(room, 1)).trimEnd()} ${suffix}`;
+  const room = maxDeviceNameLength - Buffer.byteLength(suffix, 'utf8') - 1;
+  return `${cutToBytes(baseName, Math.max(room, 1)).trimEnd()} ${suffix}`;
 }
