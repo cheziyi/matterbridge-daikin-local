@@ -182,6 +182,8 @@ export class DaikinAccessory implements AccessoryEndpoints {
   // What the setpoints showed before the controllers wrote them since the last command, in the Matter encoding.
   private setpointsBefore: Partial<Record<SetpointKind, number>> = {};
   private hasPendingCommand = false;
+  // Whether a controller turned the air conditioner off since the last command, which a mode written after it leaves off.
+  private isOffRequested = false;
   private commandTimer: NodeJS.Timeout | undefined;
   // Reads and commands run one after the other, so a read never overwrites what a command is about to send.
   private queue: Promise<void> = Promise.resolve();
@@ -393,9 +395,14 @@ export class DaikinAccessory implements AccessoryEndpoints {
     const { profile } = this.layout;
     this.listen(endpoint, () =>
       endpoint.subscribeAttribute(OnOff, 'onOff', (isOn: boolean, _wasOn: boolean, context: ActionContext) => {
-        if (isControllerWrite(context)) this.queueControl({ power: isOn }, `power ${isOn ? 'on' : 'off'}`);
+        if (isControllerWrite(context)) this.handlePower(isOn);
       }),
     );
+    // Off changes no attribute on an air conditioner that shows as off already, so only the command tells of it. The
+    // endpoint keeps its command handlers through a factory reset.
+    endpoint.addCommandHandler('OnOff.off', ({ attributes }) => {
+      if (!attributes.onOff) this.handlePower(false);
+    });
     this.listen(endpoint, () =>
       endpoint.subscribeAttribute(Thermostat, 'systemMode', (systemMode: Thermostat.SystemMode, _previous: Thermostat.SystemMode, context: ActionContext) => {
         if (isControllerWrite(context)) this.handleSystemMode(systemMode);
@@ -578,6 +585,11 @@ export class DaikinAccessory implements AccessoryEndpoints {
     else this.queueControl({ power: false }, `${mode} mode switch off`);
   }
 
+  private handlePower(isOn: boolean): void {
+    this.queueControl({ power: isOn }, `power ${isOn ? 'on' : 'off'}`);
+    this.isOffRequested = !isOn;
+  }
+
   private handleSystemMode(systemMode: Thermostat.SystemMode): void {
     if (systemMode === Thermostat.SystemMode.Off) {
       this.queueControl({ power: false }, 'mode off');
@@ -590,10 +602,15 @@ export class DaikinAccessory implements AccessoryEndpoints {
       this.scheduleCommand('a mode it does not have');
       return;
     }
-    this.queueControl({ power: true, mode }, `mode ${mode} for the Matter system mode ${Thermostat.SystemMode[systemMode]}`);
+    // An app that sets off as part of a scene sends the off command, then the mode the scene holds: the mode is taken, and
+    // the unit stays off.
+    const control: DaikinControl = this.isOffRequested ? { mode } : { power: true, mode };
+    this.queueControl(control, `mode ${mode} for the Matter system mode ${Thermostat.SystemMode[systemMode]}`);
   }
 
   private queueControl(control: DaikinControl, description: string): void {
+    // The last request for the power wins.
+    if (control.power !== undefined) this.isOffRequested = false;
     this.pending.requestControl(control);
     this.scheduleCommand(description);
   }
@@ -649,6 +666,7 @@ export class DaikinAccessory implements AccessoryEndpoints {
   private async sendPendingCommand(): Promise<void> {
     if (!this.hasPendingCommand) return;
     this.hasPendingCommand = false;
+    this.isOffRequested = false;
     const setpointsBefore = this.setpointsBefore;
     this.setpointsBefore = {};
     const unit = {

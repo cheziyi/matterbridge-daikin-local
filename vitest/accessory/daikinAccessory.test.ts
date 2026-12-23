@@ -239,6 +239,44 @@ describe('DaikinAccessory', () => {
       expect(accessory.endpoint.getAttribute(OnOff, 'onOff')).toBe(false);
     });
 
+    test('should stay off when a controller sends off and then a mode, whether the unit was off or on', async () => {
+      const { Cool, Heat, Off } = Thermostat.SystemMode;
+      // The unit is off, so the off command changes no attribute: the mode is the only change.
+      expect(accessory.endpoint.getAttribute(OnOff, 'onOff')).toBe(false);
+      await accessory.endpoint.invokeBehaviorCommand('onOff', 'off');
+      await writeAsController(accessory.endpoint, 'Thermostat', 'systemMode', Cool);
+      await accessory.flushCommands();
+      expect(client.setState).toHaveBeenCalledExactlyOnceWith({ power: false, mode: 'cool' });
+      expect(client.state.power).toBe(false);
+      expect(accessory.endpoint.getAttribute(Thermostat, 'systemMode')).toBe(Off);
+
+      // Off holds for the command it is sent with alone: a mode picked later turns the unit on.
+      await writeAsController(accessory.endpoint, 'Thermostat', 'systemMode', Cool);
+      await accessory.flushCommands();
+      expect(client.setState).toHaveBeenLastCalledWith({ power: true, mode: 'cool' });
+
+      await writeAsController(accessory.endpoint, 'OnOff', 'onOff', false);
+      await writeAsController(accessory.endpoint, 'Thermostat', 'systemMode', Heat);
+      await accessory.flushCommands();
+      expect(client.setState).toHaveBeenLastCalledWith({ power: false, mode: 'heat' });
+      expect(accessory.endpoint.getAttribute(Thermostat, 'systemMode')).toBe(Off);
+
+      // On after off turns the unit on.
+      await accessory.endpoint.invokeBehaviorCommand('onOff', 'off');
+      await writeAsController(accessory.endpoint, 'OnOff', 'onOff', true);
+      await writeAsController(accessory.endpoint, 'Thermostat', 'systemMode', Cool);
+      await accessory.flushCommands();
+      expect(client.setState).toHaveBeenLastCalledWith({ power: true, mode: 'cool' });
+
+      // An off command on a unit that is on is taken from the attribute it changes, not from the command.
+      vi.mocked(client.setState).mockClear();
+      await accessory.endpoint.executeCommandHandler('OnOff.off', {}, 'onOff', { onOff: true } as never, accessory.endpoint);
+      await accessory.flushCommands();
+      expect(client.setState).not.toHaveBeenCalled();
+      Object.assign(client.state, { power: false });
+      await accessory.refresh();
+    });
+
     test('should send a mode and its setpoint as one command', async () => {
       await writeAsController(accessory.endpoint, 'Thermostat', 'occupiedHeatingSetpoint', 2230);
       await writeAsController(accessory.endpoint, 'Thermostat', 'systemMode', Thermostat.SystemMode.Heat);

@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.4] - 2026-12-23
+
+### Fixed
+
+- [devices]: Keep an air conditioner off when a Matter app sends off and then a mode, as an app does for a scene that holds both. On a unit that was off already, the off command changed nothing and went unseen, and the mode after it turned the unit on. An off command is now taken on a unit that is off too, and a thermostat mode sent along with it sets the mode alone.
+
 ## [0.12.3] - 2026-12-23
 
 ### Changed
