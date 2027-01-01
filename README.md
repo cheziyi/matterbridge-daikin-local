@@ -355,6 +355,7 @@ A stored device that this version of the plugin cannot read, for example one sto
 ## Good to know
 
 - **Commands are grouped.** A Matter app often changes several things at once. The plugin collects the changes of 300 milliseconds and sends them to the unit as one command.
+- **A command the adapter does not answer is sent again** up to five times, after 1, 2, 4, 8 and 8 seconds. That covers a connection that is refused or dropped and a timeout, not an error the adapter answers with. What you change in the meantime is sent at once together with the waiting command, and the newest value of each setting wins. The unit is not read until the command is through or given up. A command that is given up is dropped, and the Matter app shows the state of the unit again as soon as it answers.
 - **Requests to one adapter go one at a time.** The reads and the commands of a device wait for each other, and different devices are read at the same time. A check from the setup page uses a connection of its own, so it can overlap with a read.
 - **A command is built from the last poll** instead of reading the unit again first, when that poll is no older than the poll interval, or than 30 seconds when the interval is longer. In that window, a change made on the unit's own remote control since the last poll is undone by the command. Set a shorter poll interval to narrow it.
 - **A device is reported as unreachable** after two reads in a row fail, and as reachable again on the first read that works.

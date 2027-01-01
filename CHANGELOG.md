@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2027-01-01
+
+### Added
+
+- [devices]: Send a command again when the adapter does not answer it, up to five times, after 1, 2, 4, 8 and 8 seconds. What a controller asks for in the meantime is sent at once together with the waiting command, and the newest value of each setting wins.
+
+### Changed
+
+- [devices]: A fan speed picked right after the auto fan switch was changed now wins over the switch, and turning the unit off drops a special mode that was about to be turned on.
+
 ## [0.12.4] - 2026-12-23
 
 ### Fixed

@@ -21,6 +21,21 @@
  * limitations under the License.
  */
 
+import { DaikinConnectionError, DaikinError } from 'daikin-local-control';
+
+/** The status daikin-local-control gives a request that timed out. */
+const timedOutStatusCode = 504;
+
+/**
+ * Tell whether a request failed because the adapter did not answer it, so that sending it again can help
+ *
+ * @param {unknown} error The error of the request.
+ * @returns {boolean} True for a connection that was refused or dropped, and for a timeout. False for an error the adapter answered with.
+ */
+export function isUnansweredRequest(error: unknown): boolean {
+  return error instanceof DaikinConnectionError || (error instanceof DaikinError && error.httpStatusCode === timedOutStatusCode);
+}
+
 /**
  * Describe an error in one line
  *
