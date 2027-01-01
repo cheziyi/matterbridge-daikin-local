@@ -9,7 +9,7 @@
  * The tests in this unit are supposed to run sequentially because they depend on the Matter state.
  */
 
-import { type DaikinControl, DaikinError, type DaikinSensors } from 'daikin-local-control';
+import { DaikinConnectionError, type DaikinControl, DaikinError, type DaikinSensors } from 'daikin-local-control';
 import type { MatterbridgeEndpoint } from 'matterbridge';
 import { type ActionContext, CommonNumberTag } from 'matterbridge/matter';
 import {
@@ -25,7 +25,7 @@ import {
 import { log, setupTest } from 'matterbridge/test-utils/vitest';
 import { addDevice, aggregator, createServerNode, createTestEnvironment, startServerNode, stopServerNode } from 'matterbridge/test-utils/vitest/matter';
 
-import { DaikinAccessory } from '../../src/accessory/daikinAccessory.js';
+import { DaikinAccessory, defaultCommandRetryDelaysInMs } from '../../src/accessory/daikinAccessory.js';
 import { readFanSpeed } from '../../src/accessory/matterState.js';
 import { moveSwingToPosition, PendingCommand } from '../../src/accessory/pendingCommand.js';
 import type { SwitchedMode } from '../../src/config.js';
@@ -514,6 +514,118 @@ describe('DaikinAccessory', () => {
       await accessory.flushCommands();
       expect(await accessory.refresh()).toBe(false);
       expect(client.setState).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('a command the adapter does not answer', () => {
+    const capabilities = createCapabilities({ specialModes: { auto: [], dehumidify: [], cool: ['powerful'], heat: [], fan: [] } });
+    const timeout = new DaikinError('timed out', 504);
+    let client: FakeClient;
+    let accessory: DaikinAccessory;
+
+    /**
+     * Add an accessory that was read once
+     *
+     * @param {string} name The name of the device.
+     * @param {readonly number[]} [commandRetryDelaysInMs] The waits before the retries. Defaults to the accessory's own.
+     * @returns {Promise<void>} Resolves when the accessory is read.
+     */
+    async function start(name: string, commandRetryDelaysInMs?: readonly number[]): Promise<void> {
+      client = createFakeClient({}, capabilities);
+      const config = createDeviceConfig({ name, modeControl: 'switches', modeSwitches: ['dehumidify'], specialModeSwitches: ['powerful'] });
+      accessory = new DaikinAccessory({ config, capabilities, client, log, vendorId, commandDelayInMs: 50, commandRetryDelaysInMs });
+      await addAccessory(accessory);
+      await accessory.refresh();
+      vi.clearAllMocks();
+    }
+
+    /**
+     * Wait until a retry is announced
+     *
+     * @returns {Promise<void>} Resolves when the accessory waits for a retry.
+     */
+    async function waitForRetry(): Promise<void> {
+      await vi.waitFor(() => expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('trying again')), { timeout: 5000 });
+    }
+
+    afterEach(async () => {
+      await accessory.dispose();
+    });
+
+    test('should send the command again until the adapter takes it', async () => {
+      await start('Retry', [1, 2]);
+      client.setState.mockRejectedValueOnce(new DaikinConnectionError('refused')).mockRejectedValueOnce(timeout);
+      await writeAsController(accessory.endpoint, 'OnOff', 'onOff', false);
+      await accessory.flushCommands();
+      expect(client.setState.mock.calls).toEqual([[{ power: false }], [{ power: false }], [{ power: false }]]);
+      expect(log.warn).toHaveBeenCalledWith('"Retry" did not take {"power":false}: refused: trying again in 0.001 s');
+      expect(log.error).not.toHaveBeenCalled();
+      expect(client.state.power).toBe(false);
+    });
+
+    test('should give up after the last retry, drop the command and read the state back', async () => {
+      await start('Give Up', [1, 1]);
+      client.setState.mockRejectedValueOnce(timeout).mockRejectedValueOnce(timeout).mockRejectedValueOnce(timeout);
+      await writeAsController(accessory.endpoint, 'OnOff', 'onOff', false);
+      await accessory.flushCommands();
+      expect(client.setState).toHaveBeenCalledTimes(3);
+      expect(log.error).toHaveBeenCalledWith('"Give Up" did not take {"power":false}: timed out: giving up after 3 attempts');
+      expect(accessory.endpoint.getAttribute(OnOff, 'onOff')).toBe(true);
+      // The next command does not bring it back.
+      await writeAsController(accessory.endpoint, 'Thermostat', 'occupiedCoolingSetpoint', 2200);
+      await accessory.flushCommands();
+      expect(client.setState).toHaveBeenLastCalledWith({ targetTemperatureInC: 22 });
+    });
+
+    test('should retry a special mode', async () => {
+      await start('Special', [1]);
+      const powerful = accessory.specialModeSwitches.get('powerful');
+      if (powerful === undefined) throw new Error('The powerful switch is missing');
+      client.setSpecialMode.mockRejectedValueOnce(timeout);
+      await writeAsController(powerful, 'OnOff', 'onOff', true);
+      await accessory.flushCommands();
+      expect(client.setSpecialMode).toHaveBeenCalledTimes(2);
+      expect(client.state.specialModes).toEqual(['powerful']);
+    });
+
+    test('should send a new command at once, along with the one that waits for a retry', async () => {
+      await start('Merge', [60_000]);
+      client.setState.mockRejectedValueOnce(timeout);
+      await writeAsController(accessory.endpoint, 'OnOff', 'onOff', false);
+      await waitForRetry();
+      // The timer of the new command ends the wait.
+      await writeAsController(accessory.endpoint, 'Thermostat', 'occupiedCoolingSetpoint', 2300);
+      await vi.waitFor(() => expect(client.setState).toHaveBeenCalledTimes(2), { timeout: 5000 });
+      expect(client.setState).toHaveBeenLastCalledWith({ power: false, targetTemperatureInC: 23 });
+    });
+
+    test('should keep a command that fails its last attempt when a new one came in meanwhile', async () => {
+      await start('Overlap', []);
+      let fail: () => void = () => {};
+      client.setState.mockImplementationOnce(
+        async () =>
+          new Promise((_resolve, reject) => {
+            fail = (): void => reject(timeout);
+          }),
+      );
+      const dry = getModeSwitch(accessory, 'dehumidify');
+      await writeAsController(dry, 'OnOff', 'onOff', true);
+      await vi.waitFor(() => expect(client.setState).toHaveBeenCalledTimes(1), { timeout: 5000 });
+      // Turned off again while the unit is being asked for the mode, which it leaves for cooling.
+      await writeAsController(dry, 'OnOff', 'onOff', false);
+      fail();
+      await vi.waitFor(() => expect(client.setState).toHaveBeenCalledTimes(2), { timeout: 5000 });
+      expect(client.setState).toHaveBeenLastCalledWith({ power: true, mode: 'cool' });
+      expect(log.error).not.toHaveBeenCalled();
+    });
+
+    test('should stop retrying when it is disposed', async () => {
+      await start('Gone', [60_000]);
+      client.setState.mockRejectedValueOnce(timeout);
+      await writeAsController(accessory.endpoint, 'OnOff', 'onOff', false);
+      await waitForRetry();
+      await accessory.dispose();
+      expect(client.setState).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -1550,7 +1662,40 @@ describe('DaikinAccessory', () => {
     const pending = new PendingCommand();
     pending.requestFanSpeed();
     const unit = { state: undefined, capabilities: createCapabilities(), fanSteps: ['level1', 'level2'] as const, lastManualFanSpeed: undefined, modeReplacements: {} };
-    expect(pending.take(unit, vi.fn()).control).toEqual({});
+    expect(pending.resolve(unit, vi.fn()).control).toEqual({});
+  });
+
+  test('should wait 1, 2, 4, 8 and 8 seconds before the retries by default', () => {
+    expect(defaultCommandRetryDelaysInMs).toEqual([1000, 2000, 4000, 8000, 8000]);
+  });
+
+  test('should let the newer value of each setting win when commands are added', () => {
+    const unit = { state: undefined, capabilities: createCapabilities(), fanSteps: [], lastManualFanSpeed: undefined, modeReplacements: {} } as const;
+    const older = new PendingCommand();
+    older.requestControl({ power: true, mode: 'cool' });
+    older.requestSetpoint('cool', 20);
+    older.requestSwing('vertical', true);
+    older.requestFanAuto(true);
+    older.requestSpecialMode('powerful', true);
+    older.requestSpecialMode('streamer', false);
+    const newer = new PendingCommand();
+    newer.requestSetpoint('cool', 23);
+    newer.requestSwing('horizontal', true);
+    newer.requestFanSpeed();
+    older.add(newer);
+    expect(older.resolve(unit, () => 'level2')).toEqual({
+      control: { power: true, mode: 'cool', targetTemperatureInC: 23, swingMode: 'both', fanSpeed: 'level2' },
+      specialModes: { powerful: true, streamer: false },
+    });
+    // Off wins over on, and takes the special modes that were to be turned on with it. A setpoint does not turn the unit on.
+    const newest = new PendingCommand();
+    newest.requestControl({ power: false });
+    newest.requestFanAuto(true);
+    older.add(newest);
+    expect(older.resolve(unit, () => 'level2')).toEqual({
+      control: { power: false, mode: 'cool', targetTemperatureInC: 23, swingMode: 'both', fanSpeed: 'auto' },
+      specialModes: { streamer: false },
+    });
   });
 
   test('should send no setpoint for a mode shown as one that has none', () => {
@@ -1558,7 +1703,7 @@ describe('DaikinAccessory', () => {
     pending.requestControl({ mode: 'cool' });
     pending.requestSetpoint('cool', 22);
     const unit = { state: undefined, capabilities: createCapabilities(), fanSteps: [], lastManualFanSpeed: undefined, modeReplacements: { cool: 'fan' } } as const;
-    expect(pending.take(unit, vi.fn()).control).toEqual({ mode: 'cool' });
+    expect(pending.resolve(unit, vi.fn()).control).toEqual({ mode: 'cool' });
   });
 
   test('should read the unit at once when its endpoints are in no Matter node yet', async () => {

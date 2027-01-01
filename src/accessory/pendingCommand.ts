@@ -129,11 +129,15 @@ export class PendingCommand {
   /**
    * Ask for settings of the unit
    *
+   * Turning the unit off drops the special modes that were to be turned on, which would otherwise follow it.
+   *
    * @param {DaikinControl} control The settings. Each one replaces what was asked for that setting before.
    * @returns {void}
    */
   requestControl(control: DaikinControl): void {
     Object.assign(this.control, control);
+    if (control.power !== false) return;
+    this.specialModes = Object.fromEntries(Object.entries(this.specialModes).filter(([, isOn]) => !isOn));
   }
 
   /**
@@ -180,16 +184,32 @@ export class PendingCommand {
   }
 
   /**
-   * Ask for the fan speed the fan control holds when the command is sent
+   * Ask for the fan speed the fan control holds when the command is sent, which replaces an auto fan speed asked for before
    *
    * @returns {void}
    */
   requestFanSpeed(): void {
     this.isFanSpeedRequested = true;
+    this.fanAuto = undefined;
   }
 
   /**
-   * Take what was asked for, as the command to send, and start collecting again
+   * Add what was asked for after this, where the newer value of each setting wins
+   *
+   * @param {PendingCommand} newer What was asked for since.
+   * @returns {void}
+   */
+  add(newer: PendingCommand): void {
+    this.requestControl(newer.control);
+    Object.assign(this.setpoints, newer.setpoints);
+    Object.assign(this.swing, newer.swing);
+    Object.assign(this.specialModes, newer.specialModes);
+    if (newer.isFanSpeedRequested) this.requestFanSpeed();
+    if (newer.fanAuto !== undefined) this.requestFanAuto(newer.fanAuto);
+  }
+
+  /**
+   * Work out the command to send from what was asked for, which is kept so that the command can be worked out again for a retry
    *
    * Edge cases:
    *  - a setpoint is clamped to the range of the mode the unit will be in
@@ -200,8 +220,8 @@ export class PendingCommand {
    * @param {() => FanSpeed | undefined} readFanSpeed Reads the fan speed the fan control holds. It is only called when a fan speed was asked for.
    * @returns {CommandRequests} The change of state, which is empty when nothing was asked of the state, and the special modes to turn on or off.
    */
-  take(unit: UnitSnapshot, readFanSpeed: () => FanSpeed | undefined): CommandRequests {
-    const { control, specialModes } = this;
+  resolve(unit: UnitSnapshot, readFanSpeed: () => FanSpeed | undefined): CommandRequests {
+    const control = { ...this.control };
     const mode = control.mode ?? unit.state?.mode;
     const target = this.resolveSetpoint(mode, unit);
     if (mode !== undefined && target !== undefined) control.targetTemperatureInC = clampTemperature(target, getTemperatureRange(unit.capabilities, mode));
@@ -218,13 +238,7 @@ export class PendingCommand {
     else if (this.fanAuto === false && (control.fanSpeed ?? unit.state?.fanSpeed) === 'auto') {
       control.fanSpeed = unit.lastManualFanSpeed ?? unit.fanSteps[Math.floor(unit.fanSteps.length / 2)];
     }
-    this.control = {};
-    this.setpoints = {};
-    this.swing = {};
-    this.specialModes = {};
-    this.fanAuto = undefined;
-    this.isFanSpeedRequested = false;
-    return { control, specialModes };
+    return { control, specialModes: { ...this.specialModes } };
   }
 
   // A mode takes the setpoint of the thermostat mode it is shown as. Dry and fan take none, whatever they are shown as.

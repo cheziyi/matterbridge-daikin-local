@@ -39,7 +39,7 @@ import { BridgedDeviceBasicInformation, FanControl, ModeSelect, OnOff, Thermosta
 
 import { type DaikinDeviceConfig, SWITCHED_MODES, type SwitchedMode, withExposureOf } from '../config.js';
 import { addReportedSensors, getSwitchableSpecialModes, noReportedSensors, type ReportedSensors } from '../controls.js';
-import { getErrorMessage } from '../errors.js';
+import { getErrorMessage, isUnansweredRequest } from '../errors.js';
 import { modeSelectChoices, type SelectChoices, swingSelectChoices, toModeOptions, toOperatingMode } from '../mapping.js';
 import { EndpointIds } from '../platform/endpointIds.js';
 import {
@@ -58,6 +58,9 @@ import { addHiddenSettings, isFixedVerticalPosition, moveSwingToPosition, Pendin
 
 /** How long, in milliseconds, the writes of a controller are collected before they are sent as one command. */
 export const defaultCommandDelayInMs = 300;
+
+/** How long, in milliseconds, to wait before each retry of a command the adapter did not answer. */
+export const defaultCommandRetryDelaysInMs: readonly number[] = [1000, 2000, 4000, 8000, 8000];
 
 /** How many reads in a row have to fail before the device is reported as unreachable. */
 const unreachableAfterFailures = 2;
@@ -91,6 +94,8 @@ export interface DaikinAccessoryOptions {
   ids?: EndpointIds;
   /** How long to collect the writes of a controller before sending them. Defaults to 300 milliseconds. */
   commandDelayInMs?: number;
+  /** How long to wait before each retry of a command the adapter did not answer. Defaults to 1, 2, 4, 8 and 8 seconds. */
+  commandRetryDelaysInMs?: readonly number[];
 }
 
 /** What the setup page shows about a running device. */
@@ -161,6 +166,7 @@ export class DaikinAccessory implements AccessoryEndpoints {
   private client: DaikinClient;
   private readonly log: AnsiLogger;
   private readonly commandDelayInMs: number;
+  private readonly commandRetryDelaysInMs: readonly number[];
   private readonly identity: EndpointIdentity;
   private readonly layout: AccessoryLayout;
   /** The air conditioner, when the other endpoints of the device are its parts. */
@@ -177,14 +183,18 @@ export class DaikinAccessory implements AccessoryEndpoints {
   private failureCount = 0;
   private isDisposed = false;
 
-  // What the controllers asked for since the last command was sent.
-  private readonly pending = new PendingCommand();
+  // What the controllers asked for since the last command was sent, and the command that waits for a retry.
+  private pending = new PendingCommand();
+  // The command the adapter is being asked to take.
+  private sending: PendingCommand | undefined;
   // What the setpoints showed before the controllers wrote them since the last command, in the Matter encoding.
   private setpointsBefore: Partial<Record<SetpointKind, number>> = {};
   private hasPendingCommand = false;
   // Whether a controller turned the air conditioner off since the last command, which a mode written after it leaves off.
   private isOffRequested = false;
   private commandTimer: NodeJS.Timeout | undefined;
+  // Ends the wait for the next retry, while there is one.
+  private endRetryWait: (() => void) | undefined;
   // Reads and commands run one after the other, so a read never overwrites what a command is about to send.
   private queue: Promise<void> = Promise.resolve();
   // What is subscribed on each endpoint, to subscribe it again after a factory reset of the Matter node.
@@ -206,6 +216,7 @@ export class DaikinAccessory implements AccessoryEndpoints {
     this.client = options.client;
     this.log = options.log;
     this.commandDelayInMs = options.commandDelayInMs ?? defaultCommandDelayInMs;
+    this.commandRetryDelaysInMs = options.commandRetryDelaysInMs ?? defaultCommandRetryDelaysInMs;
     this.name = options.config.name;
     this.identity = { label: this.name, serial: options.config.macAddress, vendorId: options.vendorId, ids: options.ids ?? new EndpointIds() };
     this.layout = getAccessoryLayout(this.config, this.capabilities, this.reportedSensors);
@@ -365,13 +376,14 @@ export class DaikinAccessory implements AccessoryEndpoints {
   }
 
   /**
-   * Send what the controllers asked for now, without waiting for the command delay
+   * Send what the controllers asked for now, without waiting for the command delay or for the next retry
    *
    * @returns {Promise<void>} Resolves when the command is sent and the state is read back, or when there was nothing to send.
    */
   async flushCommands(): Promise<void> {
     clearTimeout(this.commandTimer);
     this.commandTimer = undefined;
+    this.endRetryWait?.();
     await this.enqueue(async () => this.sendPendingCommand());
   }
 
@@ -386,6 +398,7 @@ export class DaikinAccessory implements AccessoryEndpoints {
     clearTimeout(this.commandTimer);
     this.commandTimer = undefined;
     this.hasPendingCommand = false;
+    this.endRetryWait?.();
     await this.queue;
     await this.disposeClient(this.client);
   }
@@ -577,7 +590,7 @@ export class DaikinAccessory implements AccessoryEndpoints {
       return;
     }
     // A switch turned off after the unit already left the mode sends nothing: the read that follows shows where the unit is.
-    const isInMode = (this.pending.mode ?? this.state?.mode) === mode;
+    const isInMode = (this.pending.mode ?? this.sending?.mode ?? this.state?.mode) === mode;
     if (!isInMode) this.scheduleCommand(`${mode} mode switch off`);
     // Leaving dry or fan goes back to cooling, or to heating on a unit that only heats: the unit's own modes, whatever
     // a replacement gives the thermostat. Leaving any other mode turns the unit off, as there is no mode to go back to.
@@ -634,6 +647,7 @@ export class DaikinAccessory implements AccessoryEndpoints {
     clearTimeout(this.commandTimer);
     this.commandTimer = setTimeout(() => {
       this.commandTimer = undefined;
+      this.endRetryWait?.();
       void this.enqueue(async () => this.sendPendingCommand());
     }, this.commandDelayInMs);
   }
@@ -644,8 +658,9 @@ export class DaikinAccessory implements AccessoryEndpoints {
     return result;
   }
 
-  // A special mode takes a request of its own, so it is sent after the state, one request for each.
-  private async sendSpecialModes(changes: Partial<Record<SpecialMode, boolean>>, mode: DaikinState['mode'] | undefined): Promise<void> {
+  // A special mode takes a request of its own, so it is sent after the state, one request for each. Returns what went
+  // wrong when the adapter did not answer one, which leaves the ones after it unsent.
+  private async sendSpecialModes(changes: Partial<Record<SpecialMode, boolean>>, mode: DaikinState['mode'] | undefined): Promise<string | undefined> {
     for (const specialMode of SPECIAL_MODES) {
       const isOn = changes[specialMode];
       if (isOn === undefined) continue;
@@ -658,17 +673,17 @@ export class DaikinAccessory implements AccessoryEndpoints {
         await this.client.setSpecialMode(specialMode, isOn);
         this.log.info(`"${this.name}" turned ${action}`);
       } catch (error) {
-        this.log.error(`"${this.name}" did not turn ${action}: ${getErrorMessage(error)}`);
+        const failure = `"${this.name}" did not turn ${action}: ${getErrorMessage(error)}`;
+        if (isUnansweredRequest(error)) return failure;
+        this.log.error(failure);
       }
     }
+    return undefined;
   }
 
-  private async sendPendingCommand(): Promise<void> {
-    if (!this.hasPendingCommand) return;
-    this.hasPendingCommand = false;
-    this.isOffRequested = false;
-    const setpointsBefore = this.setpointsBefore;
-    this.setpointsBefore = {};
+  // Returns what went wrong when the adapter did not answer, which leaves the rest of the command unsent. An error the
+  // adapter answered with is logged here: it would give the same answer again.
+  private async sendCommand(command: PendingCommand): Promise<string | undefined> {
     const unit = {
       state: this.state,
       capabilities: this.capabilities,
@@ -676,7 +691,7 @@ export class DaikinAccessory implements AccessoryEndpoints {
       lastManualFanSpeed: this.lastManualFanSpeed,
       modeReplacements: this.layout.modeReplacements,
     };
-    const { control, specialModes } = this.pending.take(unit, () => readFanSpeed(this.fan ?? this.endpoint, this.layout.fanPositions));
+    const { control, specialModes } = command.resolve(unit, () => readFanSpeed(this.fan ?? this.endpoint, this.layout.fanPositions));
     const mode = control.mode ?? this.state?.mode;
     if (Object.keys(control).length > 0) {
       addHiddenSettings(control, this.config, this.capabilities);
@@ -685,13 +700,61 @@ export class DaikinAccessory implements AccessoryEndpoints {
         await this.client.setState(control);
         this.log.info(`"${this.name}" set to ${JSON.stringify(control)}`);
       } catch (error) {
-        this.log.error(`"${this.name}" did not take ${JSON.stringify(control)}: ${getErrorMessage(error)}`);
+        const failure = `"${this.name}" did not take ${JSON.stringify(control)}: ${getErrorMessage(error)}`;
+        if (isUnansweredRequest(error)) return failure;
+        this.log.error(failure);
       }
     }
-    await this.sendSpecialModes(specialModes, mode);
+    return this.sendSpecialModes(specialModes, mode);
+  }
+
+  // The retries hold the queue, so that no read puts the state of the unit back in Matter before the command is through.
+  private async sendPendingCommand(): Promise<void> {
+    if (!this.hasPendingCommand) return;
+    this.hasPendingCommand = false;
+    this.isOffRequested = false;
+    const setpointsBefore = this.setpointsBefore;
+    this.setpointsBefore = {};
+    for (let attempt = 0; ; attempt += 1) {
+      const command = this.pending;
+      this.pending = new PendingCommand();
+      this.sending = command;
+      const failure = await this.sendCommand(command);
+      this.sending = undefined;
+      if (failure === undefined || this.isDisposed) break;
+      const delayInMs = this.commandRetryDelaysInMs[attempt];
+      if (delayInMs === undefined && !this.hasPendingCommand) {
+        this.log.error(`${failure}: giving up after ${attempt + 1} attempts`);
+        break;
+      }
+      // What the controllers ask for from here on is added to the command, so an older value never replaces a newer one.
+      command.add(this.pending);
+      this.pending = command;
+      if (!this.hasPendingCommand) {
+        this.log.warn(`${failure}: trying again in ${delayInMs / 1000} s`);
+        await this.waitForRetry(delayInMs);
+        if (this.isDisposed) break;
+      }
+      // A controller asked for something else: it is sent along with this command, by the task its timer queues.
+      if (this.hasPendingCommand) {
+        this.setpointsBefore = { ...this.setpointsBefore, ...setpointsBefore };
+        return;
+      }
+    }
     // Read back what the unit holds, which also undoes a request it did not take. The readings of the last poll are
     // recent enough to go with it.
     await this.readAndApply(false, setpointsBefore);
+  }
+
+  private async waitForRetry(delayInMs: number): Promise<void> {
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, delayInMs);
+      this.endRetryWait = (): void => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+    this.endRetryWait = undefined;
   }
 
   /**
